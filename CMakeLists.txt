@@ -69,7 +69,20 @@ check_cxx_source_compiles("
 #include <freerdp/server/rdpgfx.h>
 int main() { rdpgfx_server_context_free(nullptr); }
 " QILANTE_HAS_RDPGFX)
+check_cxx_source_compiles("
+#include <freerdp/server/disp.h>
+#include <freerdp/channels/wtsvc.h>
+int main() {
+  DispServerContext c{};
+  c.ChannelIdAssigned = nullptr;
+  WTSVirtualChannelManagerSetDVCCreationCallback(nullptr, nullptr, nullptr);
+  disp_server_context_free(nullptr);
+}
+" QILANTE_HAS_DISP)
 unset(CMAKE_REQUIRED_LIBRARIES)
+if(QILANTE_HAS_DISP AND QILANTE_HAS_RDPGFX)
+  target_compile_definitions(qilanterdp PRIVATE QILANTE_DISP)
+endif()
 if(QILANTE_HAS_RDPGFX)
   target_compile_definitions(qilanterdp PRIVATE QILANTE_RDPGFX)
 endif()

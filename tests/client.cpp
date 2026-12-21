@@ -1,4 +1,5 @@
 #include <freerdp/freerdp.h>
+#include <freerdp/event.h>
 #include <freerdp/update.h>
 #include <freerdp/input.h>
 #include <freerdp/codec/nsc.h>
@@ -20,10 +21,13 @@ static unsigned terminalPixels;
 static bool failed;
 static unsigned pixels, promptText;
 static bool checkingPrompt;
+static bool expectMarkers, frameOpen;
+static UINT32 lastFrameId;
+static unsigned frameStart, fullFrames, partialFrames;
 static bool pointerHidden;
 static unsigned pointerUpdates, pointerCachedCount, pointerWidth, pointerHeight, pointerOpaquePixels;
 static unsigned cursorPixels;
-static unsigned promptCenterX, promptHeight;
+static constexpr unsigned loginWidth = 1280, loginHeight = 720;
 static NSC_CONTEXT* decoder;
 static BYTE buffer[128 * 128 * 4];
 static BOOL checkTile(unsigned left, unsigned top, unsigned width, unsigned height)
@@ -45,9 +49,8 @@ static BOOL checkTile(unsigned left, unsigned top, unsigned width, unsigned heig
 				if (p[0] > 180 && p[1] > 180 && p[2] > 180)
 				{
 					++promptText;
-					if (promptCenterX && promptHeight &&
-					    (std::abs(int(left + x) - int(promptCenterX)) > 230 ||
-					     std::abs(int(top + y) - int(promptHeight / 2)) > 90)) failed = true;
+					if (std::abs(int(left + x) - int(loginWidth / 2)) > 230 ||
+					    std::abs(int(top + y) - int(loginHeight / 2)) > 90) failed = true;
 				}
 			}
 	if (virtualTest)
@@ -83,8 +86,32 @@ static BOOL checkTile(unsigned left, unsigned top, unsigned width, unsigned heig
 	return TRUE;
 }
 
+static BOOL frameMarker(rdpContext* ctx, const SURFACE_FRAME_MARKER* marker)
+{
+	if (!expectMarkers) return FALSE;
+	if (marker->frameAction == SURFACECMD_FRAMEACTION_BEGIN)
+	{
+		if (frameOpen || marker->frameId != lastFrameId + 1) return FALSE;
+		frameOpen = true;
+		lastFrameId = marker->frameId;
+		frameStart = pixels;
+		return TRUE;
+	}
+	if (marker->frameAction != SURFACECMD_FRAMEACTION_END || !frameOpen ||
+	    marker->frameId != lastFrameId || pixels == frameStart) return FALSE;
+	frameOpen = false;
+	const auto area = freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopWidth) *
+	                  freerdp_settings_get_uint32(ctx->settings, FreeRDP_DesktopHeight);
+	if (pixels - frameStart == area) ++fullFrames;
+	else if (pixels - frameStart < area) ++partialFrames;
+	else return FALSE;
+	return !freerdp_settings_get_uint32(ctx->settings, FreeRDP_FrameAcknowledge) ||
+	       ctx->update->SurfaceFrameAcknowledge(ctx, lastFrameId);
+}
+
 static BOOL surface(rdpContext*, const SURFACE_BITS_COMMAND* cmd)
 {
+	if (checkingPrompt && expectMarkers && !frameOpen) failed = true;
 	const auto& b = cmd->bmp;
 	// The two bytes following the four NSCodec plane lengths encode
 	// ColorLossLevel and ChromaSubsamplingLevel respectively.
@@ -260,8 +287,8 @@ int main(int argc, char** argv)
 		return TRUE;
 	};
 	ctx->update->SurfaceBits = surface;
+	ctx->update->SurfaceFrameMarker = frameMarker;
 	ctx->update->BitmapUpdate = bitmap;
-	promptCenterX = requestedWidth / 2;
 	if (std::getenv("QILANTE_TEST_DUAL"))
 	{
 		rdpMonitor monitors[2]{};
@@ -275,19 +302,35 @@ int main(int argc, char** argv)
 		monitors[1].x = -monitors[1].width;
 		if (!freerdp_settings_set_monitor_def_array_sorted(settings, monitors, 2) ||
 		    !freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, TRUE)) return 2;
-		promptCenterX = requestedWidth * 3 / 4;
 	}
-	promptHeight = requestedHeight;
 	checkingPrompt = argv[2][0] == 'P' || argv[2][0] == '9';
+	const bool disableMarkers = std::getenv("QILANTE_TEST_NO_MARKERS") != nullptr;
+	if (disableMarkers)
+	{
+		// FreeRDP copies the server's marker flag during Demand Active. Clear both
+		// representations before Confirm Active to emulate a marker-less client.
+		auto disable = [](void* context, const ActivatedEventArgs*) {
+			auto* s = static_cast<rdpContext*>(context)->settings;
+			const auto flags = freerdp_settings_get_uint32(s, FreeRDP_SurfaceCommandsSupported);
+			if (!freerdp_settings_set_uint32(s, FreeRDP_SurfaceCommandsSupported, flags & ~SURFCMDS_FRAME_MARKER) ||
+			    !freerdp_settings_set_bool(s, FreeRDP_SurfaceFrameMarkerEnabled, FALSE))
+				failed = true;
+		};
+		if (PubSub_SubscribeActivated(ctx->pubSub, disable) < 0) return 2;
+	}
+	expectMarkers = checkingPrompt && !expectBitmap && !disableMarkers;
 	const bool connected = freerdp_connect(client);
 	ctx->update->pointer->PointerSystem = onPointer;
 	ctx->update->pointer->PointerNew = onPointerNew;
 	ctx->update->pointer->PointerLarge = onPointerLarge;
 	ctx->update->pointer->PointerColor = onPointerColor;
 	ctx->update->pointer->PointerCached = onPointerCached;
-	if (connected && requestedWidth &&
-	    (freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) != requestedWidth ||
-	     freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) != requestedHeight))
+	const auto sizeIs = [&](unsigned width, unsigned height) {
+		return freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) == width &&
+		       freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) == height;
+	};
+	if (connected && (checkingPrompt ? !sizeIs(loginWidth, loginHeight)
+	                                 : requestedWidth && !sizeIs(requestedWidth, requestedHeight)))
 		failed = true;
 	if (connected && argv[2][0] == '7')
 	{
@@ -315,13 +358,22 @@ int main(int argc, char** argv)
 	if (connected && waitForRedraw && freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth) != 32)
 		failed = true;
 	const unsigned screen = requestedWidth ? requestedWidth * requestedHeight : 1280 * 720;
+	unsigned beforeSubmit = 0;
 	bool clicked = false;
 	const auto start = std::chrono::steady_clock::now();
 	auto end = start + std::chrono::seconds(prompt ? 4 : plasma ? 3 : launchTerminal ? 2 : 1);
+	// A cold Plasma launch can outlast the initial sign-in redraws.
+	if (prompt && waitForRedraw) end += std::chrono::seconds(6);
 	while (connected && std::chrono::steady_clock::now() < end)
 	{
-		if (prompt && !clicked && pixels >= (waitForRedraw ? 2 : 1) * screen)
+		if (prompt && waitForRedraw && clicked && pixels - beforeSubmit >= screen &&
+		    sizeIs(requestedWidth, requestedHeight)) break;
+		const bool ready = expectMarkers ? fullFrames >= (waitForRedraw ? 2u : 1u) &&
+		                                   (!waitForRedraw || partialFrames > 0) && !frameOpen
+		                                 : pixels >= (waitForRedraw ? 2 : 1) * loginWidth * loginHeight;
+		if (prompt && !clicked && ready)
 		{
+			beforeSubmit = pixels;
 			checkingPrompt = false;
 			fprintf(stderr, "Sign-in text pixels: %u\n", promptText);
 			if (promptText < 200) failed = true;
@@ -363,6 +415,12 @@ int main(int argc, char** argv)
 		    !freerdp_check_event_handles(ctx)) break;
 	}
 	fprintf(stderr, "connected=%d tiles=%d\n", connected, tiles);
+	if (prompt)
+	{
+		fprintf(stderr, "Sign-in frames: full=%u partial=%u\n", fullFrames, partialFrames);
+		if (frameOpen) failed = true;
+		if (argv[2][0] == '9' && requestedWidth && !sizeIs(requestedWidth, requestedHeight)) failed = true;
+	}
 	freerdp_disconnect(client);
 	freerdp_context_free(client);
 	freerdp_free(client);
@@ -384,7 +442,7 @@ int main(int argc, char** argv)
 	if (failed || maxError > (expectBitmap == 16 ? 7 : expectBitmap ? 0 : 4)) return 1;
 	if (argv[2][0] == '0') return connected || tiles;
 	if (!connected) return 1;
-	if (prompt) return !clicked || (argv[2][0] == '9' ? pixels < (waitForRedraw ? 3 : 2) * screen : pixels >= (waitForRedraw ? 3 : 2) * screen);
+	if (prompt) return !clicked || (argv[2][0] == '9' ? pixels - beforeSubmit < screen : pixels - beforeSubmit >= loginWidth * loginHeight);
 	if (virtualTest)
 	{
 		fprintf(stderr, "Terminal pixels: %u\n", terminalPixels);

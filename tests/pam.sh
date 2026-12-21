@@ -9,7 +9,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$dir/scripts"
-cp scripts/virtual-desktop.sh scripts/resize-plasma.py "$dir/scripts/"
+cp scripts/virtual-desktop.sh scripts/resize-plasma.py scripts/seed-plasma.sh "$dir/scripts/"
 ln -s "$PWD/build-host" "$dir/build-host"
 bash scripts/generate-self-signed-cert.sh "$dir" 2>/dev/null
 cat > "$dir/check" <<'CHECK'
@@ -31,6 +31,9 @@ export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-$XDG_RUNTIME_DIR}"
 export XDG_CONFIG_HOME="$dir/config" XDG_CACHE_HOME="$dir/cache" XDG_RUNTIME_DIR="$dir"
 mode=(bitmap16)
 codec=(--bitmap16)
+if [[ ${1:-} == --frames ]]; then
+    export QILANTE_TEST_NSC=1 QILANTE_LOG_FILE="$dir/frames.log"
+fi
 if [[ ${QILANTE_TEST_NSC:-0} == 1 ]]; then mode=(); codec=(); fi
 args=(--pam --control "${codec[@]}" --port 43389 --cert "$dir/server.crt" --key "$dir/server.key")
 if build-host/qilanterdp --virtual-desktop "${args[@]}" --legacy-tls >"$dir/reject" 2>&1; then exit 1; fi
@@ -40,6 +43,17 @@ pid=$!
 sleep .5
 kill -0 "$pid"
 client=build-host/loopback-client
+if [[ ${1:-} == --frames ]]; then
+    export QILANTE_TEST_USER="$(id -un)" QILANTE_TEST_SIZE=5120x1440
+    "$client" "" 9 nsc-client16
+    grep -q 'sign-in: first surface frame acknowledged' "$QILANTE_LOG_FILE"
+    QILANTE_TEST_NO_MARKERS=1 "$client" "" 9 nsc-client16
+    grep -q 'sign-in: frame markers=0' "$QILANTE_LOG_FILE"
+    QILANTE_TEST_DUAL=1 "$client" "" 9 nsc-client16
+    QILANTE_TEST_SIZE=1280x720 "$client" "" 9 nsc-client16
+    echo "Sign-in frame tests passed"
+    exit 0
+fi
 QILANTE_TEST_USER=wrong-user "$client" fixture 0 "${mode[@]}"
 export QILANTE_TEST_USER="$(id -un)"
 "$client" wrong 0 "${mode[@]}"

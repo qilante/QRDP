@@ -4,6 +4,11 @@
 #include <freerdp/channels/drdynvc.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/server/rdpgfx.h>
+#ifdef QILANTE_DISP
+#include <freerdp/server/disp.h>
+#include <atomic>
+#include "diagnostics.h"
+#endif
 #include <freerdp/codec/color.h>
 #include <freerdp/settings.h>
 #include <winpr/synch.h>
@@ -179,7 +184,18 @@ struct Video::State
 	unsigned width{}, height{}, count{}, rate{}, sent{}, acknowledged{};
 	bool opened{}, ready{}, disabled{}, suspend{};
 	Clock::time_point deadline{}, lastAck{};
-	explicit State(rdpContext* ctx) : context(ctx)
+	UINT32 version{};
+#ifdef QILANTE_DISP
+	DispServerContext* display{};
+	UINT32 displayId{};
+	bool displayTried{};
+	// The DISP worker only publishes a size. All RDP and capture work stays
+	// on the peer thread, which coalesces requests during a window drag.
+	std::atomic<UINT32> layout{};
+	UINT32 target{};
+	Clock::time_point resizeAfter{};
+#endif
+	State(rdpContext* ctx, bool graphics) : context(ctx), disabled(!graphics)
 	{
 		vcm = WTSOpenServerA(reinterpret_cast<LPSTR>(ctx));
 		if (!vcm || vcm == INVALID_HANDLE_VALUE)
@@ -191,6 +207,13 @@ struct Video::State
 	~State()
 	{
 		encoder.stop();
+#ifdef QILANTE_DISP
+		if (display)
+		{
+			WTSVirtualChannelManagerSetDVCCreationCallback(vcm, nullptr, nullptr);
+			disp_server_context_free(display);
+		}
+#endif
 		if (gfx) rdpgfx_server_context_free(gfx);
 		if (vcm) WTSCloseServer(vcm);
 	}
@@ -234,6 +257,12 @@ struct Video::State
 		}
 		RDPGFX_CAPS_CONFIRM_PDU confirm{best};
 		if (gfx->CapsConfirm(gfx, &confirm)) return ERROR_INTERNAL_ERROR;
+		version = best->version;
+		return resetGraphics();
+	}
+
+	UINT resetGraphics()
+	{
 		MONITOR_DEF monitors[16]{};
 		UINT32 monitorCount = 0;
 		const auto clientMonitors = freerdp_settings_get_uint32(context->settings, FreeRDP_MonitorCount);
@@ -300,7 +329,7 @@ struct Video::State
 		ready = true;
 		lastAck = Clock::now();
 		g_message("RDPGFX AVC420 NVENC active: %ux%u, %u surface(s), %u monitor(s), cap 0x%x, %u kbit/s",
-		          width, height, count, monitorCount, best->version, rate);
+		          width, height, count, monitorCount, version, rate);
 		return 0;
 	}
 
@@ -346,7 +375,7 @@ struct Video::State
 };
 
 bool Video::initialize() { return WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi()); }
-Video::Video(rdpContext* c) : state(std::make_unique<State>(c)) {}
+Video::Video(rdpContext* c, bool graphics) : state(std::make_unique<State>(c, graphics)) {}
 Video::~Video() = default;
 bool Video::active() const { return state->ready; }
 bool Video::pending() const { return !state->disabled && !state->ready; }
@@ -354,14 +383,14 @@ bool Video::pending() const { return !state->disabled && !state->ready; }
 DWORD Video::eventHandles(HANDLE* out, DWORD max) const
 {
 	const auto& s = *state;
-	if (s.disabled || !out || max == 0) return 0;
+	if (!out || max == 0) return 0;
 	DWORD n = 0;
 	if (s.vcm && n < max)
 	{
 		if (HANDLE h = WTSVirtualChannelManagerGetEventHandle(s.vcm))
 			out[n++] = h;
 	}
-	if (s.opened && s.gfx && n < max)
+	if (!s.disabled && s.opened && s.gfx && n < max)
 	{
 		if (HANDLE h = rdpgfx_server_get_event_handle(s.gfx))
 		{
@@ -370,6 +399,96 @@ DWORD Video::eventHandles(HANDLE* out, DWORD max) const
 	}
 	return n;
 }
+
+#ifdef QILANTE_DISP
+bool Video::pollDisplay()
+{
+	auto& s = *state;
+	if (!s.vcm || !WTSVirtualChannelManagerIsChannelJoined(s.vcm, DRDYNVC_SVC_CHANNEL_NAME))
+		return true;
+	if (!WTSVirtualChannelManagerCheckFileDescriptor(s.vcm)) return false;
+	if (s.displayTried || WTSVirtualChannelManagerGetDrdynvcState(s.vcm) != DRDYNVC_STATE_READY)
+		return true;
+	s.displayTried = true;
+	auto* d = s.display = disp_server_context_new(s.vcm);
+	if (!d) return true;
+	d->custom = &s;
+	d->rdpcontext = s.context;
+	d->MaxNumMonitors = 1;
+	d->MaxMonitorAreaFactorA = 8192;
+	d->MaxMonitorAreaFactorB = 4096;
+	d->ChannelIdAssigned = [](DispServerContext* channel, UINT32 id) -> BOOL {
+		static_cast<State*>(channel->custom)->displayId = id;
+		return TRUE;
+	};
+	d->DispMonitorLayout = [](DispServerContext* channel, const DISPLAY_CONTROL_MONITOR_LAYOUT_PDU* p) -> UINT {
+		if (p->NumMonitors != 1) return 0;
+		const auto& m = p->Monitors[0];
+		if (m.Left || m.Top || m.Width < 200 || m.Height < 200 || m.Width > 8192 || m.Height > 4096)
+			return 0;
+		// AVC420 requires even dimensions.
+		static_cast<State*>(channel->custom)->layout.store(((m.Width & ~1u) << 16) | (m.Height & ~1u));
+		return 0;
+	};
+	WTSVirtualChannelManagerSetDVCCreationCallback(s.vcm, [](void* data, UINT32 id, INT32 status) -> BOOL {
+		auto& st = *static_cast<State*>(data);
+		if (id == st.displayId && status >= 0)
+		{
+			const auto rc = st.display->DisplayControlCaps(st.display);
+			diag::log("display control: capabilities status=%u", rc);
+		}
+		return TRUE;
+	}, &s);
+	if (d->Open(d)) diag::log("display control unavailable");
+	return true;
+}
+
+bool Video::takeLayout(unsigned& w, unsigned& h)
+{
+	auto& s = *state;
+	const auto now = Clock::now();
+	if (auto size = s.layout.exchange(0); size && size != s.target)
+	{
+		s.target = size;
+		s.resizeAfter = now + std::chrono::milliseconds(200);
+	}
+	if (!s.target || now < s.resizeAfter) return false;
+	w = s.target >> 16;
+	h = s.target & 0xffff;
+	s.target = 0;
+	return true;
+}
+
+Video::ResizeResult Video::resize(unsigned w, unsigned h, unsigned bitrate)
+{
+	auto& s = *state;
+	if (!s.ready) return ResizeResult::Failed;
+	const auto oldWidth = s.width, oldHeight = s.height, oldCount = s.count, oldRate = s.rate;
+	s.width = w;
+	s.height = h;
+	s.count = w > 4096 ? 2 : 1;
+	s.rate = bitrate ? bitrate : std::clamp(w * h / 130u, 6000u, 80000u);
+	// Starting the encoder releases the previous NVENC sessions. Probe the new
+	// size before touching either the client's surfaces or the shared output.
+	if (!s.prepare())
+	{
+		s.width = oldWidth;
+		s.height = oldHeight;
+		s.count = oldCount;
+		s.rate = oldRate;
+		diag::log("display resize: encoder rejected %ux%u, restoring %ux%u", w, h, oldWidth, oldHeight);
+		return s.prepare() ? ResizeResult::Unchanged : ResizeResult::Failed;
+	}
+	// A wide output has two additional offscreen decode surfaces.
+	for (unsigned i = oldCount == 2 ? 3 : 1; i > 0; --i)
+	{
+		RDPGFX_DELETE_SURFACE_PDU del{UINT16(i - 1)};
+		if (s.gfx->DeleteSurface(s.gfx, &del)) return ResizeResult::Failed;
+	}
+	s.acknowledged = s.sent;
+	return s.resetGraphics() ? ResizeResult::Failed : ResizeResult::Applied;
+}
+#endif
 
 bool Video::congested() const
 {
@@ -478,7 +597,7 @@ bool Video::send(const std::shared_ptr<const Frame>& frame, bool refresh, uint64
 namespace qilantep
 {
 struct Video::State {};
-Video::Video(rdpContext*) {}
+Video::Video(rdpContext*, bool) {}
 Video::~Video() = default;
 bool Video::initialize() { return false; }
 DWORD Video::eventHandles(HANDLE*, DWORD) const { return 0; }

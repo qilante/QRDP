@@ -49,6 +49,13 @@ static std::string utf16leToUtf8(const BYTE* src, size_t byteLen)
 	iconv_close(cd);
 	out.resize(out.size() - outL);
 	while (!out.empty() && out.back() == '\0') out.pop_back();
+	size_t n = 0;
+	for (size_t i = 0; i < out.size(); ++i) {
+		if (out[i] == '\r' && i + 1 < out.size() && out[i + 1] == '\n')
+			continue;
+		out[n++] = out[i];
+	}
+	out.resize(n);
 	return out;
 }
 
@@ -94,10 +101,12 @@ bool Clipboard::readLocal(std::string& out)
 bool Clipboard::writeLocal(const std::string& text)
 {
 	if (text.empty()) return false;
-	FILE* p = popen("timeout 1 wl-copy 2>/dev/null", "w");
+	FILE* p = popen("timeout 1 wl-copy --type 'text/plain;charset=utf-8' 2>/dev/null", "w");
 	if (!p) return false;
-	fwrite(text.data(), 1, text.size(), p);
-	return pclose(p) == 0;
+	size_t w = fwrite(text.data(), 1, text.size(), p);
+	int flushResult = (fflush(p) == 0) ? 0 : -1;
+	int rc = pclose(p);
+	return w == text.size() && rc == 0 && flushResult == 0;
 }
 
 /* ---- PDU helpers ---- */
@@ -143,9 +152,8 @@ bool Clipboard::sendFormatList()
 	wStream* s = makePdu(CB_FORMAT_LIST, 0, CLIP_SHORT_ENTRY);
 	if (!s) return false;
 	Stream_Write_UINT32(s, CF_UNICODETEXT);
-	char name[32] = {};
-	std::snprintf(name, sizeof(name), "CF_UNICODETEXT");
-	Stream_Write(s, name, 32);
+	/* Entry is unnamed: CF_UNICODETEXT followed by 32 zero bytes. */
+	Stream_Zero(s, 32);
 	return sendPdu(s);
 }
 
@@ -335,8 +343,8 @@ void Clipboard::handleFormatList(const BYTE* data, size_t len)
 	if (hasUnicode)
 	{
 		sendFormatListResponse(true);
-		pending_ = true;
-		sendFormatDataRequest(CF_UNICODETEXT);
+		pending_ = sendFormatDataRequest(CF_UNICODETEXT);
+		lastCheck_ = Clock::now();
 	}
 	else sendFormatListResponse(false);
 	WLog_INFO(CL_LOG_TAG, "client format list (v2): %zu formats unicode=%d",
@@ -362,12 +370,22 @@ void Clipboard::handleFormatDataRequest(const BYTE* data, size_t len)
 		sendFormatDataResponse(nullptr, 0);
 		return;
 	}
-	const std::string u16 = utf8ToUtf16le(local);
-	/* Append UTF-16LE NUL terminator for wire format. */
+	std::string crlf;
+	crlf.reserve(local.size() + local.size() / 2 + 2);
+	for (size_t i = 0; i < local.size(); ++i) {
+		if (local[i] == '\n' && (i == 0 || local[i - 1] != '\r'))
+			crlf.push_back('\r');
+		crlf.push_back(local[i]);
+	}
+
+	const std::string u16 = utf8ToUtf16le(crlf);
 	std::string wire = u16;
 	wire.push_back('\0');
 	wire.push_back('\0');
-	sendFormatDataResponse(reinterpret_cast<const BYTE*>(wire.data()), wire.size());
+
+	if (!sendFormatDataResponse(reinterpret_cast<const BYTE*>(wire.data()), wire.size()))
+		return;
+
 	lastLocal_ = local;
 	WLog_INFO(CL_LOG_TAG, "served CF_UNICODETEXT (%zu bytes wire)", wire.size());
 }
@@ -434,12 +452,20 @@ void Clipboard::poll()
 	const auto now = Clock::now();
 	const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCheck_).count();
 	if (since < CLIP_POLL_MS) return;
+	if (pending_ && since < 2000) return;
+	pending_ = false;
 	lastCheck_ = now;
 	std::string local;
-	if (!readLocal(local) || local == lastLocal_) return;
+	if (!readLocal(local) || local == lastLocal_)
+		return;
+
+	if (!sendFormatList())
+	{
+		WLog_WARN(CL_LOG_TAG, "failed to push format list to channel");
+		return;
+	}
+
 	lastLocal_ = local;
-	/* Local selection changed: announce it so the client may pull. */
-	sendFormatList();
 	WLog_INFO(CL_LOG_TAG, "local clipboard changed, format list pushed");
 }
 

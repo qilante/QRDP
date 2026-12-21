@@ -111,7 +111,7 @@ and Password. A supplied username is prefilled. Press Tab or click to switch
 fields. Returning to Username selects it for replacement and clears the password.
 Enter advances to Password or submits the login. Escape cancels the connection.
 Only the Linux account running the server can sign in.
-The prompt times out after 90 seconds. It uses the reported keyboard layout
+The sign-in screen always uses 1280×720 and times out after 90 seconds. It uses the reported keyboard layout
 (US, UK, Spanish, Latin American, German, French or Italian) with US fallback.
 The desktop stays inaccessible until PAM approves the login.
 
@@ -124,7 +124,14 @@ On reconnect, the server uses Python 3 and `kscreen-doctor` to switch the
 private KWin virtual output to the client resolution while keeping apps open.
 If another viewer is connected or the mode is unavailable, the desktop fits
 inside the requested size with black margins to preserve its proportions.
-Reconnect after changing the client size. Live window resizing is unsupported.
+For single-monitor PAM sessions, clients that send RDP Display Control
+updates can resize the desktop without reconnecting. During sign-in the
+server saves the requested size and applies it after authentication.
+For example, use `+dynamic-resolution` with `xfreerdp3`. The server waits
+for the resize to settle, rounds dimensions down to even pixels and accepts
+sizes from 200×200 through 8192×4096. This requires a build with FreeRDP
+Display Control and RDPGFX server support. Multi-monitor layouts and clients
+that only scale their local window still require a reconnect to change resolution.
 
 
 ## Clipboard

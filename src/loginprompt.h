@@ -1,5 +1,6 @@
 #pragma once
 #include "capture.h"
+#include "diagnostics.h"
 #include <cairo.h>
 #include <xkbcommon/xkbcommon.h>
 #include <algorithm>
@@ -23,6 +24,20 @@ class LoginPrompt
 public:
 	std::string username;
 	char password[513]{};
+	// Record only the first occurrence of each event, never key data or coordinates.
+	bool gotMouse = false;
+	bool gotKey = false;
+	bool gotUnicode = false;
+	bool gotSync = false;
+	bool gotPartial = false;
+
+	void noteOnce(bool& flag, const char* kind)
+	{
+		if (flag) return;
+		flag = true;
+		diag::log("sign-in: first %s", kind);
+	}
+
 	bool submitted = false;
 	bool cancelled = false;
 	bool dirty = true;

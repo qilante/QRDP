@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     char script[512];
     snprintf(script, sizeof(script), "%s/wl-paste", dir);
     FILE* f = fopen(script, "w");
-    assert(f); fputs("#!/bin/sh\nprintf Hi\n", f); fclose(f);
+    assert(f); fputs("#!/bin/sh\nprintf 'Hi\\nX\\r\\n'\n", f); fclose(f);
     chmod(script, 0755);
 
     char wlCopyPath[512];
@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     char clipFile[512];
     snprintf(clipFile, sizeof(clipFile), "%s/clip_received", dir);
     char wlCopyScript[512];
-    snprintf(wlCopyScript, sizeof(wlCopyScript), "#!/bin/sh\ncat > %s\n", clipFile);
+    snprintf(wlCopyScript, sizeof(wlCopyScript), "#!/bin/sh\nif [ \"$1\" != \"--type\" ] || [ \"$2\" != \"text/plain;charset=utf-8\" ]; then exit 1; fi\ncat > %s\n", clipFile);
     f = fopen(wlCopyPath, "w");
     assert(f); fputs(wlCopyScript, f); fclose(f);
     chmod(wlCopyPath, 0755);
@@ -138,12 +138,16 @@ int main(int argc, char** argv) {
         Stream_Free(resp, TRUE);
     }
 
+    usleep(550000);
+    clip.poll();
+    assert(!takePdu());
+
     /* 6. Inbound write: inject CB_FORMAT_DATA_RESPONSE with UTF-16LE text.
            pending_ was set true by handleFormatList in step 4.
            Server calls writeLocal -> fake wl-copy writes to clipFile. */
     {
-        /* UTF-16LE for U+4F60 U+597D + NUL terminator */
-        const BYTE wire[] = { 0x60, 0x4F, 0x7D, 0x59, 0x00, 0x00 };
+        /* UTF-16LE for U+4F60 U+597D + CRLF + X + NUL terminator */
+        const BYTE wire[] = { 0x60, 0x4F, 0x7D, 0x59, 0x0D, 0x00, 0x0A, 0x00, 0x58, 0x00, 0x00, 0x00 };
         char pkt[sizeof(CLIPRDR_HEADER) + sizeof(wire)] = {};
         CLIPRDR_HEADER hdr{};
         hdr.msgType = CB_FORMAT_DATA_RESPONSE;
@@ -156,16 +160,34 @@ int main(int argc, char** argv) {
         /* Verify fake wl-copy received exact UTF-8 for U+4F60 U+597D. */
         struct stat st;
         assert(stat(clipFile, &st) == 0);
-        /* UTF-8 for 你好 = E4 BD A0 E5 A5 BD = 6 bytes */
-        assert(st.st_size == 6);
+        /* UTF-8 for 你好 + LF + X = E4 BD A0 E5 A5 BD 0A 58 = 8 bytes */
+        assert(st.st_size == 8);
         f = fopen(clipFile, "rb");
         assert(f);
-        unsigned char got[6] = {};
+        unsigned char got[8] = {};
         size_t n = fread(got, 1, sizeof(got), f);
         fclose(f);
-        assert(n == 6);
+        assert(n == 8);
         assert(got[0] == 0xE4 && got[1] == 0xBD && got[2] == 0xA0);
         assert(got[3] == 0xE5 && got[4] == 0xA5 && got[5] == 0xBD);
+        assert(got[6] == 0x0A);
+        assert(got[7] == 0x58);
+    }
+
+    {
+        // 1. Verify CLIPRDR_FORMAT_LIST PDU content
+        usleep(550000);
+        clip.poll();
+        wStream* pdu = takePdu();
+        assert(pdu != nullptr);
+        assert(Stream_GetPosition(pdu) == sizeof(CLIPRDR_HEADER) + 36);
+        CLIPRDR_HEADER hdr{};
+        std::memcpy(&hdr, Stream_Buffer(pdu), sizeof(hdr));
+        assert(hdr.msgType == CB_FORMAT_LIST && hdr.dataLen == 36);
+        const BYTE* payload = Stream_Buffer(pdu) + sizeof(hdr);
+        const BYTE expected[36] = { CF_UNICODETEXT };
+        assert(memcmp(payload, expected, 36) == 0);
+        Stream_Free(pdu, TRUE);
     }
 
     /* 7. Inject CB_FORMAT_DATA_REQUEST for CF_UNICODETEXT → server reads local clipboard. */
@@ -181,7 +203,7 @@ int main(int argc, char** argv) {
         assert(inject(&peer, reinterpret_cast<BYTE*>(pkt), sizeof(pkt)));
     }
 
-    /* 8. Verify server responded with FORMAT_DATA_RESPONSE (OK, "Hi" in UTF-16LE). */
+    /* 8. Verify server responded with FORMAT_DATA_RESPONSE (OK, multiline UTF-16LE). */
     {
         wStream* resp = takePdu();
         assert(resp);
@@ -191,12 +213,10 @@ int main(int argc, char** argv) {
         std::memcpy(&rhdr, Stream_Buffer(resp), sizeof(rhdr));
         assert(rhdr.msgType == CB_FORMAT_DATA_RESPONSE);
         assert(rhdr.msgFlags == CB_RESPONSE_OK);
-        /* Payload: UTF-16LE "Hi" + NUL terminator = 6 bytes. */
-        assert(rhdr.dataLen == 6);
-        const BYTE* pay = Stream_Buffer(resp) + sizeof(rhdr);
-        assert(pay[0] == 'H' && pay[1] == 0);
-        assert(pay[2] == 'i' && pay[3] == 0);
-        assert(pay[4] == 0 && pay[5] == 0); /* NUL terminator */
+        const BYTE expected[] = { 72, 0, 105, 0, 13, 0, 10, 0, 88, 0, 13, 0, 10, 0, 0, 0 };
+        assert(rhdr.dataLen == sizeof(expected));
+        assert(pos == sizeof(rhdr) + sizeof(expected));
+        assert(std::memcmp(Stream_Buffer(resp) + sizeof(rhdr), expected, sizeof(expected)) == 0);
         Stream_Free(resp, TRUE);
     }
 

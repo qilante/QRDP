@@ -68,13 +68,14 @@ struct ServerRuntime
 #ifdef QILANTE_PAM
 	LoginSession session;
 	bool desktopStarted = false;
+	bool displayControl = false;
 	std::mutex loginLock;
 	std::atomic<unsigned> viewers{0};
 
-	bool resizeDesktop(unsigned width, unsigned height)
+	bool resizeDesktop(unsigned width, unsigned height, unsigned activeViewers = 0)
 	{
 		const auto* helper = g_getenv("QILANTE_RESIZE_HELPER");
-		if (!helper || viewers.load() || (width == nativeWidth && height == nativeHeight)) return false;
+		if (!helper || viewers.load() != activeViewers || (width == nativeWidth && height == nativeHeight)) return false;
 		const auto w = std::to_string(width), h = std::to_string(height);
 		GError* error = nullptr;
 		auto* child = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, "/usr/bin/python3",
@@ -243,9 +244,14 @@ struct PeerContext
 	bool refresh;
 	bool paused;
 	bool verified;
+	UINT32 signInFrameId;
+	bool signInAcknowledged;
 #ifdef QILANTE_PAM
 	LoginPrompt* prompt;
-	unsigned promptLeft, promptTop;
+	static constexpr unsigned loginWidth = 1280, loginHeight = 720;
+	static constexpr unsigned promptLeft = (loginWidth - 460) / 2, promptTop = (loginHeight - 180) / 2;
+	unsigned desktopWidth, desktopHeight;
+	bool monitorLayout;
 #endif
 	VirtualInput* device;
 	Clipboard* clipboard;
@@ -277,6 +283,8 @@ BOOL peerContextNew(freerdp_peer* peer, rdpContext* context)
 	ctx->nsc = nullptr;
 	ctx->stream = nullptr;
 	ctx->verified = false;
+	ctx->signInFrameId = 0;
+	ctx->signInAcknowledged = false;
 	ctx->width = ctx->height = 0;
 #ifdef QILANTE_PAM
 	ctx->prompt = nullptr;
@@ -512,6 +520,17 @@ BOOL sendFrame(freerdp_peer* peer, std::shared_ptr<const Frame>& previous,
 		const auto tileWidth = bitmap ? 64u : tileSize(width);
 		const auto tileHeight = bitmap ? 64u : tileSize(height);
 		const auto prevStride = previous ? previous->stride : 0u;
+			// A full repaint and a panel-only repaint each form one surface frame.
+			// Bitmap updates and the authenticated desktop have separate paths.
+			const bool markFrame = !ctx->verified && !bitmap &&
+			    freerdp_settings_get_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled);
+			SURFACE_FRAME_MARKER marker{};
+			if (markFrame)
+			{
+				marker.frameAction = SURFACECMD_FRAMEACTION_BEGIN;
+				marker.frameId = ++ctx->signInFrameId;
+				if (!update->SurfaceFrameMarker(update->context, &marker)) return FALSE;
+			}
 		for (unsigned y = 0; y < height; y += tileHeight)
 		{
 			for (unsigned x = 0; x < width; x += tileWidth)
@@ -581,14 +600,25 @@ BOOL sendFrame(freerdp_peer* peer, std::shared_ptr<const Frame>& previous,
 				if (!update->SurfaceBits(update->context, &cmd)) return FALSE;
 			}
 		}
+			if (markFrame)
+			{
+				marker.frameAction = SURFACECMD_FRAMEACTION_END;
+				if (!update->SurfaceFrameMarker(update->context, &marker)) return FALSE;
+			}
 		previous = std::move(current);
 	}
 	if (!ctx->verified && ctx->refresh)
 	{
-		diag::log("full sign-in frame bytes: %llu", (unsigned long long)bytes);
+		diag::log("full sign-in frame bytes: %llu, mode=%s, prior ack seen=%d",
+		          (unsigned long long)bytes, bitmap ? "bitmap" : raw ? "raw" : "NSCodec",
+		          ctx->signInAcknowledged);
 		WLog_INFO(QL_LOG_TAG, "Sign-in screen sent (%llu bytes)", static_cast<unsigned long long>(bytes));
 		std::fflush(stdout);
 	}
+#ifdef QILANTE_PAM
+	if (ctx->prompt && !ctx->refresh && bytes)
+		ctx->prompt->noteOnce(ctx->prompt->gotPartial, "partial panel update sent");
+#endif
 	ctx->refresh = false;
 	return TRUE;
 }
@@ -787,32 +817,71 @@ BOOL sendPointer(PeerContext* ctx, Capture* capture, bool force)
 }
 
 #ifdef QILANTE_PAM
-// RDP monitor positions are relative to the primary monitor, so a monitor
-// to its left or above it has negative coordinates.
-void positionPrompt(PeerContext* ctx, const rdpSettings* settings)
+bool configureView(PeerContext* ctx)
 {
-	const unsigned w = std::min(ctx->width, 460u), h = std::min(ctx->height, 180u);
-	ctx->promptLeft = (ctx->width - w) / 2;
-	ctx->promptTop = (ctx->height - h) / 2;
-	const auto count = freerdp_settings_get_uint32(settings, FreeRDP_MonitorCount);
-	if (count < 2 || count > 16) return;
-	const rdpMonitor* primary = nullptr;
-	int64_t left = 0, top = 0;
-	for (unsigned i = 0; i < count; ++i)
-	{
-		auto* m = static_cast<const rdpMonitor*>(
-		    freerdp_settings_get_pointer_array(settings, FreeRDP_MonitorDefArray, i));
-		if (!m) return;
-		left = std::min<int64_t>(left, m->x);
-		top = std::min<int64_t>(top, m->y);
-		if (m->is_primary) primary = m;
-	}
-	if (!primary || primary->width < int(w) || primary->height < int(h)) return;
-	const auto x = primary->x - left, y = primary->y - top;
-	if (x + primary->width > ctx->width || y + primary->height > ctx->height) return;
-	ctx->promptLeft = x + (primary->width - w) / 2;
-	ctx->promptTop = y + (primary->height - h) / 2;
+	if (ctx->horizontal) gst_video_scaler_free(ctx->horizontal);
+	if (ctx->vertical) gst_video_scaler_free(ctx->vertical);
+	ctx->horizontal = ctx->vertical = nullptr;
+	auto scaler = [](unsigned from, unsigned to) {
+		return gst_video_scaler_new(GST_VIDEO_RESAMPLER_METHOD_LINEAR,
+		                            GST_VIDEO_SCALER_FLAG_NONE, 2, from, to, nullptr);
+	};
+	// A second viewer must not resize another active client's desktop.
+	ctx->viewWidth = std::max(2u, std::min(ctx->width, ctx->height * ctx->nativeWidth / ctx->nativeHeight));
+	ctx->viewHeight = std::max(2u, std::min(ctx->height, ctx->width * ctx->nativeHeight / ctx->nativeWidth));
+	if (ctx->viewWidth != ctx->nativeWidth && !(ctx->horizontal = scaler(ctx->nativeWidth, ctx->viewWidth)))
+		return FALSE;
+	if (ctx->viewHeight != ctx->nativeHeight && !(ctx->vertical = scaler(ctx->nativeHeight, ctx->viewHeight)))
+		return FALSE;
+	return true;
 }
+
+#ifdef QILANTE_DISP
+bool resizePeer(freerdp_peer* peer, unsigned w, unsigned h, HANDLE& frameEvent)
+{
+	auto* ctx = reinterpret_cast<PeerContext*>(peer->context);
+	auto* server = static_cast<ServerRuntime*>(peer->ContextExtra);
+	auto* settings = ctx->base.settings;
+	const bool gfx = ctx->video->active();
+	diag::log("display resize: %ux%u -> %ux%u (%s)", ctx->width, ctx->height, w, h,
+	          gfx ? "RDPGFX" : "classic");
+	ctx->refresh = true;
+	if (gfx)
+	{
+		const auto result = ctx->video->resize(w, h, server->config.bitrate);
+		if (result != Video::ResizeResult::Applied)
+			return result == Video::ResizeResult::Unchanged;
+	}
+	ctx->width = w;
+	ctx->height = h;
+	{
+		std::lock_guard lock(server->loginLock);
+		if (!server->config.currentDesktop && server->viewers.load() == 1)
+		{
+			// Retire the subscription before replacing the shared capture.
+			server->capture->unsubscribe(frameEvent);
+			frameEvent = nullptr;
+			if (server->resizeDesktop(w, h, 1))
+			{
+				std::string error;
+				if (!server->startCapture(error))
+				{
+					diag::log("display resize: capture restart failed");
+					return false;
+				}
+			}
+		}
+		ctx->nativeWidth = server->nativeWidth;
+		ctx->nativeHeight = server->nativeHeight;
+		if (!configureView(ctx)) return false;
+	}
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, w) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, h)) return false;
+	ctx->pointer->reset();
+	return gfx || ctx->base.update->DesktopResize(&ctx->base);
+}
+#endif
+
 #endif
 
 BOOL peerCapabilities(freerdp_peer* peer)
@@ -840,6 +909,11 @@ BOOL peerCapabilities(freerdp_peer* peer)
 		if (server->config.verbose)
 			WLog_INFO(QL_LOG_TAG, "Client requested %u bpp, advertising 32 bpp for NSCodec", requested);
 	}
+#ifdef QILANTE_PAM
+	if (ctx->prompt && !ctx->prompt->submitted)
+		return freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, ctx->width) &&
+		       freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, ctx->height);
+#endif
 	if (!ctx->verified)
 	{
 		if (!ctx->width)
@@ -850,8 +924,8 @@ BOOL peerCapabilities(freerdp_peer* peer)
 #ifdef QILANTE_PAM
 		if (server->config.pam)
 		{
-			const auto w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-			const auto h = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+			const auto w = ctx->prompt ? ctx->desktopWidth : freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+			const auto h = ctx->prompt ? ctx->desktopHeight : freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 			if (!ctx->prompt && w >= 64 && w <= 8192 && h >= 64 && h <= 8192)
 			{
 				ctx->width = w;
@@ -868,7 +942,14 @@ BOOL peerCapabilities(freerdp_peer* peer)
 				{
 					freerdp_settings_set_string(settings, FreeRDP_Password, nullptr);
 					ctx->prompt = new LoginPrompt(freerdp_settings_get_uint32(settings, FreeRDP_KeyboardLayout), user);
-					positionPrompt(ctx, settings);
+					// Keep the real monitor array intact, but do not advertise its
+					// geometry alongside the temporary single-screen login surface.
+					ctx->desktopWidth = ctx->width;
+					ctx->desktopHeight = ctx->height;
+					ctx->monitorLayout = freerdp_settings_get_bool(settings, FreeRDP_SupportMonitorLayoutPdu);
+					if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMonitorLayoutPdu, FALSE)) return FALSE;
+					ctx->width = PeerContext::loginWidth;
+					ctx->height = PeerContext::loginHeight;
 					diag::log("sign-in prompt created for client %ux%u at %u,%u", w, h,
 					          ctx->promptLeft, ctx->promptTop);
 					WLog_INFO(QL_LOG_TAG, "Client %ux%u, monitors %u, sign-in at %u,%u", w, h,
@@ -878,9 +959,20 @@ BOOL peerCapabilities(freerdp_peer* peer)
 				return freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, ctx->width) &&
 				       freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, ctx->height);
 			}
-			if (ctx->prompt && !ctx->prompt->submitted) return FALSE;
+			if (ctx->prompt)
+			{
+				ctx->width = ctx->desktopWidth;
+				ctx->height = ctx->desktopHeight;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMonitorLayoutPdu, ctx->monitorLayout))
+					return FALSE;
+			}
 			std::unique_lock lock(server->loginLock, std::try_to_lock);
-			if (!lock.owns_lock()) return FALSE;
+			if (!lock.owns_lock())
+			{
+				diag::log("sign-in: login lock busy");
+				return FALSE;
+			}
+			diag::log("PAM authentication started");
 			const int pid = server->session.authenticate(user, password, peer->hostname, ctx->width, ctx->height);
 			delete ctx->prompt;
 			ctx->prompt = nullptr;
@@ -891,6 +983,7 @@ BOOL peerCapabilities(freerdp_peer* peer)
 				WLog_WARN(QL_LOG_TAG, "PAM login denied or session unavailable");
 				return FALSE;
 			}
+			diag::log("PAM authentication succeeded");
 			if (!server->config.currentDesktop && server->desktopStarted)
 				server->resizeDesktop(ctx->width, ctx->height);
 			if (!server->capture)
@@ -921,17 +1014,7 @@ BOOL peerCapabilities(freerdp_peer* peer)
 			ctx->nativeHeight = server->nativeHeight;
 			WLog_INFO(QL_LOG_TAG, "Client requested %ux%u, source %ux%u, RDP %ux%u",
 			          w, h, ctx->nativeWidth, ctx->nativeHeight, ctx->width, ctx->height);
-			auto scaler = [](unsigned from, unsigned to) {
-				return gst_video_scaler_new(GST_VIDEO_RESAMPLER_METHOD_LINEAR,
-				                            GST_VIDEO_SCALER_FLAG_NONE, 2, from, to, nullptr);
-			};
-			// A second viewer must not resize another active client's desktop.
-			ctx->viewWidth = std::max(2u, std::min(ctx->width, ctx->height * ctx->nativeWidth / ctx->nativeHeight));
-			ctx->viewHeight = std::max(2u, std::min(ctx->height, ctx->width * ctx->nativeHeight / ctx->nativeWidth));
-			if (ctx->viewWidth != ctx->nativeWidth && !(ctx->horizontal = scaler(ctx->nativeWidth, ctx->viewWidth)))
-				return FALSE;
-			if (ctx->viewHeight != ctx->nativeHeight && !(ctx->vertical = scaler(ctx->nativeHeight, ctx->viewHeight)))
-				return FALSE;
+			if (!configureView(ctx)) return FALSE;
 			++server->viewers;
 		}
 		else
@@ -964,6 +1047,8 @@ BOOL peerActivate(freerdp_peer* peer)
 		auto* input = ctx->base.input;
 		input->MouseEvent = [](rdpInput* in, UINT16 flags, UINT16 x, UINT16 y) -> BOOL {
 			auto* view = reinterpret_cast<PeerContext*>(in->context);
+			if (view->prompt && (flags & PTR_FLAGS_BUTTON1) && (flags & PTR_FLAGS_DOWN))
+				view->prompt->noteOnce(view->prompt->gotMouse, "click");
 			if (view->prompt && (flags & PTR_FLAGS_BUTTON1) && (flags & PTR_FLAGS_DOWN) &&
 			    x >= view->promptLeft && y >= view->promptTop)
 			{
@@ -975,21 +1060,27 @@ BOOL peerActivate(freerdp_peer* peer)
 		};
 		input->KeyboardEvent = [](rdpInput* in, UINT16 flags, UINT8 code) -> BOOL {
 			auto* prompt = reinterpret_cast<PeerContext*>(in->context)->prompt;
+			if (prompt) prompt->noteOnce(prompt->gotKey, "keyboard input");
 			if (prompt) prompt->key(code, flags & KBD_FLAGS_EXTENDED, flags & KBD_FLAGS_RELEASE);
 			return TRUE;
 		};
 		input->UnicodeKeyboardEvent = [](rdpInput* in, UINT16 flags, UINT16 code) -> BOOL {
 			auto* prompt = reinterpret_cast<PeerContext*>(in->context)->prompt;
+			if (prompt) prompt->noteOnce(prompt->gotUnicode, "Unicode input");
 			if (prompt && !(flags & KBD_FLAGS_RELEASE)) prompt->character(code);
 			return TRUE;
 		};
 		input->SynchronizeEvent = [](rdpInput* in, UINT32 flags) -> BOOL {
 			auto* prompt = reinterpret_cast<PeerContext*>(in->context)->prompt;
+			if (prompt) prompt->noteOnce(prompt->gotSync, "keyboard sync");
 			if (prompt) prompt->sync(flags & KBD_SYNC_CAPS_LOCK, flags & KBD_SYNC_NUM_LOCK);
 			return TRUE;
 		};
 		diag::log("activation: sign-in panel %ux%u at %u,%u",
 			  ctx->width, ctx->height, ctx->promptLeft, ctx->promptTop);
+		diag::log("sign-in: frame markers=%d ack window=%u",
+		          !config.bitmapDepth && freerdp_settings_get_bool(ctx->base.settings, FreeRDP_SurfaceFrameMarkerEnabled),
+		          freerdp_settings_get_uint32(ctx->base.settings, FreeRDP_FrameAcknowledge));
 		ctx->refresh = true;
 		ctx->paused = false;
 		return TRUE;
@@ -1160,10 +1251,14 @@ DWORD peerThreadMain(LPVOID arg)
 		return 0;
 	}
 
+	bool needChannels = server->config.nvenc;
+#if defined(QILANTE_DISP) && defined(QILANTE_PAM)
+	needChannels = needChannels || server->displayControl;
+#endif
+	if (needChannels && !server->pattern)
+		reinterpret_cast<PeerContext*>(peer->context)->video = new Video(peer->context, server->config.nvenc);
 	if (server->config.nvenc && !server->pattern)
 	{
-		auto* view = reinterpret_cast<PeerContext*>(peer->context);
-		view->video = new Video(peer->context);
 		if (!freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE) ||
 		    !freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE))
 		{
@@ -1198,13 +1293,23 @@ DWORD peerThreadMain(LPVOID arg)
 		}
 		auto* view = reinterpret_cast<PeerContext*>(p->context);
 		WLog_INFO(QL_LOG_TAG, "Display mode: %s, %u bpp, %ux%u",
-		          bitmap ? "bitmap" : view->video ? "negotiating RDPGFX" : "NSCodec", depth, view->width, view->height);
+		          bitmap ? "bitmap" : view->video && view->video->pending() ? "negotiating RDPGFX" : "NSCodec", depth, view->width, view->height);
 		return bitmap || freerdp_settings_get_bool(p->context->settings, FreeRDP_NSCodec) ||
-		       (view->video && freerdp_settings_get_bool(p->context->settings, FreeRDP_SupportGraphicsPipeline));
+		       (view->video && view->video->pending() && freerdp_settings_get_bool(p->context->settings, FreeRDP_SupportGraphicsPipeline));
 	};
 	peer->Activate = peerActivate;
 	peer->context->update->RefreshRect = refreshRect;
 	peer->context->update->SuppressOutput = suppressOutput;
+	peer->context->update->SurfaceFrameAcknowledge = [](rdpContext* context, UINT32 id) -> BOOL {
+		auto* view = reinterpret_cast<PeerContext*>(context);
+		// Acknowledgements are optional. Never delay sign-in waiting for one.
+		if (!view->signInAcknowledged && id && id <= view->signInFrameId)
+		{
+			view->signInAcknowledged = true;
+			diag::log("sign-in: first surface frame acknowledged");
+		}
+		return TRUE;
+	};
 
 	if (!peer->Initialize(peer))
 	{
@@ -1244,11 +1349,25 @@ DWORD peerThreadMain(LPVOID arg)
 #ifdef QILANTE_PAM
 		if (ctx->prompt)
 		{
-			if (ctx->prompt->cancelled || Clock::now() >= ctx->prompt->deadline) break;
+			if (ctx->prompt->cancelled || Clock::now() >= ctx->prompt->deadline)
+			{
+				diag::log("sign-in: %s", ctx->prompt->cancelled ? "cancelled" : "deadline exceeded");
+				break;
+			}
 			if (ctx->prompt->submitted)
 			{
-				if (!peerCapabilities(peer) || !ctx->verified || !peerActivate(peer)) break;
+				diag::log("sign-in: submitted");
+				const bool resize = ctx->width != ctx->desktopWidth || ctx->height != ctx->desktopHeight;
+				// DesktopResize re-enters peerCapabilities and then peerActivate.
+				// Do not send desktop pixels until the client confirms the new size.
+				if (!peerCapabilities(peer) || !ctx->verified ||
+				    !(resize ? ctx->base.update->DesktopResize(&ctx->base) : peerActivate(peer)))
+				{
+					diag::log("sign-in: desktop transition failed");
+					break;
+				}
 				previous.reset();
+				if (resize) continue;
 			}
 		}
 #endif
@@ -1261,9 +1380,35 @@ DWORD peerThreadMain(LPVOID arg)
 		}
 		if (ctx->verified && server->capture && !frameEvent)
 			frameEvent = server->capture->subscribe();
-		if (ctx->video && ctx->verified && peer->activated && peer->connected)
+		if (ctx->video && peer->activated && peer->connected)
 		{
-			if (!ctx->video->poll(ctx->width, ctx->height, server->config.bitrate, ctx->refresh)) break;
+#if defined(QILANTE_DISP) && defined(QILANTE_PAM)
+			if (server->displayControl && freerdp_settings_get_uint32(ctx->base.settings, FreeRDP_MonitorCount) <= 1)
+			{
+				if (!ctx->video->pollDisplay()) break;
+				unsigned w, h;
+				if (ctx->prompt)
+				{
+					if (ctx->video->takeLayout(w, h))
+					{
+						ctx->desktopWidth = w;
+						ctx->desktopHeight = h;
+						diag::log("sign-in: queued desktop size %ux%u", w, h);
+					}
+				}
+				else if (!ctx->video->pending() && ctx->video->takeLayout(w, h) &&
+				         (ctx->width != w || ctx->height != h))
+				{
+					previous.reset();
+					lastSource.reset();
+					scaled.reset();
+					scaledSpare.reset();
+					if (!resizePeer(peer, w, h, frameEvent)) break;
+					continue;
+				}
+			}
+#endif
+			if (ctx->verified && !ctx->video->poll(ctx->width, ctx->height, server->config.bitrate, ctx->refresh)) break;
 			count += ctx->video->eventHandles(handles + count, 31 - count);
 		}
 		DWORD timeout = 1000;
@@ -1281,7 +1426,7 @@ DWORD peerThreadMain(LPVOID arg)
 			const auto now = Clock::now();
 			const bool wantFrame = !negotiating && !throttled && (now >= next || ctx->refresh || promptDirty);
 			if (wantFrame && frameEvent) ResetEvent(frameEvent);
-			if (!sendPointer(ctx, server->capture.get(), wantFrame && ctx->refresh))
+			if (!sendPointer(ctx, ctx->verified ? server->capture.get() : nullptr, wantFrame && ctx->refresh))
 			{
 				WLog_WARN(QL_LOG_TAG, "Pointer update failed");
 				break;
@@ -1374,7 +1519,11 @@ DWORD peerThreadMain(LPVOID arg)
 		{
 			WINPR_ASSERT(peer->CheckFileDescriptor);
 			if (!peer->CheckFileDescriptor(peer))
+			{
+				diag::log("peer I/O ended: active=%d verified=%d FreeRDP=0x%08x",
+				          !!peer->activated, ctx->verified, (unsigned)freerdp_get_last_error(peer->context));
 				break;
+			}
 		}
 	}
 
@@ -1458,7 +1607,15 @@ bool RdpServer::start(std::string& error)
 	if (impl->config.pam && !impl->session.start(impl->config, error)) return false;
 #endif
 
-	if (impl->config.nvenc && !Video::initialize())
+	bool channels = impl->config.nvenc;
+#if defined(QILANTE_DISP) && defined(QILANTE_PAM)
+	channels = channels || impl->config.pam;
+#endif
+	const bool channelsReady = channels && Video::initialize();
+#if defined(QILANTE_DISP) && defined(QILANTE_PAM)
+	impl->displayControl = impl->config.pam && channelsReady;
+#endif
+	if (impl->config.nvenc && !channelsReady)
 	{
 		error = "NVENC requires FreeRDP with RDPGFX server support. Use the host build or omit --nvenc";
 		return false;
