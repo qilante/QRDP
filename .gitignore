@@ -66,3 +66,17 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Local dependencies and build outputs
+/.deps/
+/build/
+/build-*/
+/tests/clipboard_test
+__pycache__/
+
+# Local credentials
+/pass.txt
+/certs/
+/certs-lan/
+*.key
+*.pem

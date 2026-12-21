@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Arch Linux. Reuse the host's authentication, lockout and account policies.
+auth      include   system-remote-login
+-auth     optional  pam_kwallet5.so force_run
+account   include   system-remote-login
+# This is a desktop inside an existing user login. Do not start another
+# logind seat or replace the login UID.
+session   required  pam_unix.so
+-session  optional  pam_kwallet5.so auto_start force_run
