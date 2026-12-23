@@ -153,7 +153,9 @@ Test with:
     ctest --test-dir build -R clipboard --output-on-failure
 ## Desktop Sound
 
-Without `--audio`, the server skips sound redirection. Private Plasma sessions
+Without `--audio`, the server skips sound redirection.
+Private desktops then set `SDL_AUDIODRIVER` and `SDL_AUDIO_DRIVER` to `dummy`,
+so apps start without audio. Private Plasma sessions
 discard default ALSA playback and launch Flatpak Chrome from the menu with
 audio output disabled. Apps using their own audio backends may still probe
 for devices.

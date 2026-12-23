@@ -46,6 +46,10 @@ if ((pam)) && [[ $desktop != plasma || $EUID == 0 ]]; then
     exit 1
 fi
 
+if ((!audio)); then
+    export SDL_AUDIODRIVER=dummy SDL_AUDIO_DRIVER=dummy
+fi
+
 original=$(declare -p XDG_RUNTIME_DIR XDG_DATA_DIRS XDG_CONFIG_DIRS XDG_CONFIG_HOME XDG_CACHE_HOME PULSE_SERVER 2>/dev/null || true)
 pam_restart_status=$((128 + $(kill -l USR1)))
 
