@@ -130,7 +130,7 @@ private:
 	static GstFlowReturn onNewSample(GstAppSink* appsink, gpointer user);
 	static GstBusSyncReply onBusMessage(GstBus* bus, GstMessage* msg, gpointer user);
 	void pushFrame(std::shared_ptr<Frame> next);
-	void updateCursor(std::shared_ptr<CursorImage> next);
+	void updateCursor(std::shared_ptr<const CursorImage> next);
 	void markFailed();
 	void wakeListenersLocked();
 

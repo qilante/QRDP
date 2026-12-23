@@ -122,12 +122,12 @@ void closeVirtualInput(VirtualInput *device)
 	delete device;
 }
 
-static void move(VirtualInput *device, UINT16 x, UINT16 y)
+static void move(VirtualInput *device, UINT16 x, UINT16 y, [[maybe_unused]] bool motion)
 {
 	if (device->portal) return device->portal->portalMotion(x, y);
 #ifdef QILANTE_PLASMA
 	if (device->plasma)
-		return plasmaMove(device->plasma, x, y);
+		return plasmaMove(device->plasma, x, y, motion);
 #endif
 	XTestFakeMotionEvent(device->display, 0, x, y, CurrentTime);
 	XFlush(device->display);
@@ -166,7 +166,7 @@ BOOL pointerEvent(VirtualInput *device, UINT16 flags, UINT16 x, UINT16 y)
 		scroll(device, flags);
 	else
 	{
-		move(device, x, y);
+		move(device, x, y, (flags & PTR_FLAGS_MOVE) != 0);
 		const unsigned masks[] = {0, PTR_FLAGS_BUTTON1, PTR_FLAGS_BUTTON3, PTR_FLAGS_BUTTON2};
 		for (unsigned i = 1; i < 4; ++i)
 			if (flags & masks[i])
@@ -179,7 +179,7 @@ BOOL extendedPointerEvent(VirtualInput *device, UINT16 flags, UINT16 x, UINT16 y
 {
 	if (!device)
 		return TRUE;
-	move(device, x, y);
+	move(device, x, y, false);
 	if (flags & PTR_XFLAGS_BUTTON1)
 		setButton(device, 4, flags & PTR_XFLAGS_DOWN);
 	if (flags & PTR_XFLAGS_BUTTON2)

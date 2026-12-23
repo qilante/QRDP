@@ -48,6 +48,9 @@ struct Plasma
 	bool unicode{};
 	uint32_t node{};
 	bool failed{};
+	bool baselineValid{};
+	wl_fixed_t baselineX{};
+	wl_fixed_t baselineY{};
 
 	~Plasma()
 	{
@@ -81,6 +84,7 @@ static void outputMode(void *data, wl_output *, uint32_t flags, int32_t width, i
 	if (flags & WL_OUTPUT_MODE_CURRENT)
 	{
 		auto &p = *static_cast<Plasma *>(data);
+		p.baselineValid = false;
 		p.physicalWidth = width;
 		p.physicalHeight = height;
 	}
@@ -91,13 +95,19 @@ static void outputDone(void *, wl_output *) {}
 static void outputScale(void *data, wl_output *, int32_t factor)
 {
 	if (factor > 0)
-		static_cast<Plasma *>(data)->integerScale = factor;
+	{
+		auto &p = *static_cast<Plasma *>(data);
+		p.integerScale = factor;
+		p.baselineValid = false;
+	}
 }
 
 #ifdef QILANTE_XDG_OUTPUT
 static void xdgOutputLogicalPosition(void *data, zxdg_output_v1 *, int32_t x, int32_t y)
 {
 	auto &p = *static_cast<Plasma *>(data);
+	if (p.logicalX != x || p.logicalY != y)
+		p.baselineValid = false;
 	p.logicalX = x;
 	p.logicalY = y;
 }
@@ -105,6 +115,8 @@ static void xdgOutputLogicalPosition(void *data, zxdg_output_v1 *, int32_t x, in
 static void xdgOutputLogicalSize(void *data, zxdg_output_v1 *, int32_t width, int32_t height)
 {
 	auto &p = *static_cast<Plasma *>(data);
+	if (p.logicalWidth != width || p.logicalHeight != height)
+		p.baselineValid = false;
 	p.logicalWidth = width;
 	p.logicalHeight = height;
 }
@@ -295,7 +307,7 @@ static void dispatchPending(Plasma *p)
 	wl_display_dispatch_pending(p->display);
 }
 
-void plasmaMove(Plasma *p, unsigned x, unsigned y)
+void plasmaMove(Plasma *p, unsigned x, unsigned y, bool motion)
 {
 	dispatchPending(p);
 	double lx = static_cast<double>(x);
@@ -311,8 +323,22 @@ void plasmaMove(Plasma *p, unsigned x, unsigned y)
 		lx /= p->integerScale;
 		ly /= p->integerScale;
 	}
-	org_kde_kwin_fake_input_pointer_motion_absolute(
-		p->input, wl_fixed_from_double(lx), wl_fixed_from_double(ly));
+	const auto cx = wl_fixed_from_double(lx), cy = wl_fixed_from_double(ly);
+	// KWin forwards deltas to locked surfaces and ignores absolute motion there.
+	// Keep the absolute update to resync the desktop when the lock ends.
+	if (motion && p->baselineValid)
+	{
+		const auto dx = cx - p->baselineX;
+		const auto dy = cy - p->baselineY;
+		if (dx != 0 || dy != 0)
+		{
+			org_kde_kwin_fake_input_pointer_motion(p->input, dx, dy);
+		}
+	}
+	p->baselineX = cx;
+	p->baselineY = cy;
+	p->baselineValid = true;
+	org_kde_kwin_fake_input_pointer_motion_absolute(p->input, cx, cy);
 	wl_display_flush(p->display);
 }
 void plasmaScroll(Plasma *p, bool horizontal, int delta)

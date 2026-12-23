@@ -496,6 +496,8 @@ struct Capture::PipeWireStream
 	spa_video_info_raw format{};
 	bool hasFormat = false;
 	bool wantCursorMeta = false;
+	bool cursorHiddenByKWin = false;
+	std::shared_ptr<const CursorImage> savedCursor;
 	bool logged = false;
 	bool wasStreaming = false;
 	unsigned targetWidth = 0;
@@ -560,8 +562,36 @@ struct Capture::PipeWireStream
 		const spa_meta* meta = spa_buffer_find_meta(buf, SPA_META_Cursor);
 		if (!meta || !meta->data || meta->size < sizeof(spa_meta_cursor)) return;
 		const auto* mc = static_cast<const spa_meta_cursor*>(meta->data);
-		if (!spa_meta_cursor_is_valid(mc)) return;
-		if (mc->bitmap_offset == 0) return;
+		if (!spa_meta_cursor_is_valid(mc))
+		{
+#ifdef QILANTE_PLASMA
+			if (owner->plasma && !cursorHiddenByKWin)
+			{
+				cursorHiddenByKWin = true;
+				std::uint64_t serial = 0;
+				savedCursor = owner->latestCursor(serial);
+				// KWin uses ID zero when the cursor leaves the stream. Portals may simply have no update.
+				owner->updateCursor(std::make_shared<CursorImage>());
+			}
+#endif
+			return;
+		}
+
+		if (cursorHiddenByKWin)
+		{
+			cursorHiddenByKWin = false;
+			if (mc->bitmap_offset == 0)
+			{
+				owner->updateCursor(std::move(savedCursor));
+			}
+			else
+			{
+				savedCursor.reset();
+			}
+		}
+
+		if (mc->bitmap_offset == 0)
+			return;
 		if (mc->bitmap_offset < sizeof(spa_meta_cursor) ||
 		    mc->bitmap_offset + sizeof(spa_meta_bitmap) > meta->size)
 			return;
@@ -973,7 +1003,7 @@ void Capture::pushFrame(std::shared_ptr<Frame> next)
 	wakeListenersLocked();
 }
 
-void Capture::updateCursor(std::shared_ptr<CursorImage> next)
+void Capture::updateCursor(std::shared_ptr<const CursorImage> next)
 {
 	std::lock_guard lock(mutex);
 	if (cursor && next && cursor->equals(*next)) return;
