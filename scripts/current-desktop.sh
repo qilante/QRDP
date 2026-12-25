@@ -7,6 +7,7 @@ if [[ -f /.flatpak-info ]]; then
     exec flatpak-spawn --host "$root/scripts/current-desktop.sh" "$@"
 fi
 server="$root/build-host/qilanterdp"
+if [[ $root == /opt/qilanterdp ]]; then server="$root/bin/qilanterdp"; fi
 if [[ ${1:-} == --help ]]; then exec "$server" --help; fi
 if [[ $EUID == 0 ]]; then echo "Run as your desktop user." >&2; exit 1; fi
 if [[ ${XDG_SESSION_TYPE:-} == wayland || ( -n ${WAYLAND_DISPLAY:-} && ${XDG_SESSION_TYPE:-} != x11 ) ]]; then
@@ -39,11 +40,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 mkdir "$dir/pam.d"
-cp "$root/scripts/qilanterdp.pam" "$dir/pam.d/qilanterdp"
-for policy in system-remote-login system-login system-auth other; do
-    [[ -r /etc/pam.d/$policy ]] || { echo "Missing PAM policy $policy" >&2; exit 1; }
-    ln -s "/etc/pam.d/$policy" "$dir/pam.d/$policy"
+# PAM includes must resolve in the private pam_start_confdir directory.
+for file in /etc/pam.d/*; do
+    [[ ${file##*/} == qilanterdp ]] || ln -s "$file" "$dir/pam.d/"
 done
+if [[ $root != /opt/qilanterdp ]]; then
+    cp "$root/scripts/qilanterdp.pam" "$dir/pam.d/qilanterdp"
+elif [[ -r /etc/pam.d/common-auth && -r /etc/pam.d/common-account ]]; then
+    printf 'auth include common-auth\naccount include common-account\n' > "$dir/pam.d/qilanterdp"
+elif [[ -r /etc/pam.d/system-remote-login ]]; then
+    cp "$root/scripts/qilanterdp.pam" "$dir/pam.d/qilanterdp"
+elif [[ -r /etc/pam.d/system-auth ]]; then
+    printf 'auth include system-auth\naccount include system-auth\n' > "$dir/pam.d/qilanterdp"
+else
+    echo "Missing supported host PAM login policy" >&2
+    exit 1
+fi
 export QILANTE_SHARE_RUNTIME="$dir"
 echo "Local and remote users see the same desktop."
 "$server" --current-desktop --pam "$@" &

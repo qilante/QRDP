@@ -9,6 +9,11 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BUILD_DIR="$PROJECT_DIR/build"
 DEPS_DIR="$PROJECT_DIR/.deps"
 
+if [[ ${1:-} == --bundle ]]; then
+    shift
+    exec bash "$PROJECT_DIR/packaging/build.sh" "$@"
+fi
+
 echo "=== QilanteRDP Build Script ==="
 echo "Project: $PROJECT_DIR"
 echo "Build:   $BUILD_DIR"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Share the current desktop with QilanteRDP
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=/usr/bin/qilanterdp-share
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

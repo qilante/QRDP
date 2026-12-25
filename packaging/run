@@ -1,0 +1,25 @@
+#!/bin/bash
+set -eu
+app=/opt/qilanterdp
+export PATH="$app/tools:$PATH"
+export GST_PLUGIN_SYSTEM_PATH_1_0="$app/gst" GST_PLUGIN_PATH_1_0="" GST_REGISTRY_FORK=no
+export GST_REGISTRY_1_0="${XDG_CACHE_HOME:-$HOME/.cache}/qilanterdp/registry.bin"
+export PIPEWIRE_MODULE_DIR="$app/pipewire" PIPEWIRE_CONFIG_DIR="$app/config" SPA_PLUGIN_DIR="$app/spa"
+export XKB_CONFIG_ROOT="$app/xkb" OPENSSL_CONF="$app/openssl.cnf" OPENSSL_MODULES="$app/ossl"
+case "${0##*/}" in
+    qilanterdp-cert) exec "$app/scripts/generate-self-signed-cert.sh" "$@" ;;
+    qilanterdp-share)
+        if (( $# == 0 )); then
+            dir="${XDG_CONFIG_HOME:-$HOME/.config}/qilanterdp"
+            if [[ ! -e $dir/server.crt && ! -e $dir/server.key ]]; then
+                "$app/scripts/generate-self-signed-cert.sh" "$dir"
+            fi
+            set -- --cert "$dir/server.crt" --key "$dir/server.key"
+            if [[ -f $dir/options ]]; then
+                mapfile -t args < "$dir/options"
+                set -- "$@" "${args[@]}"
+            fi
+        fi
+        exec "$app/scripts/current-desktop.sh" "$@" ;;
+    *) exec "$app/bin/qilanterdp" "$@" ;;
+esac

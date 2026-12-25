@@ -1,9 +1,60 @@
 # QilanteRDP
 
-A C++20 RDP server for X11 and KDE Plasma Wayland using FreeRDP 3.33.1.
+A C++20 RDP server for X11 and Wayland using FreeRDP 3.33.1.
 It listens on loopback by default and requires TLS, a username and a password.
 
-## Build and test
+## Portable Linux release
+
+[Download the Linux x86-64 installer](build-release/QilanteRDP-0.1.0-linux-x86_64.bundle?raw=true) or use the copy in your checkout. See the [release notes and test results](build-release/README.md) for platform coverage.
+
+### Install and run
+
+Use a trusted copy of the bundle. The embedded SHA-256 detects payload corruption. It does not authenticate the publisher.
+
+```sh
+# From the repository root
+cd build-release
+sha256sum -c SHA256SUMS
+bundle=./QilanteRDP-0.1.0-linux-x86_64.bundle
+chmod +x "$bundle"
+"$bundle" --version
+"$bundle" --check
+sudo "$bundle" --install
+qilanterdp-share
+```
+
+Run the last command as the logged-in user, or open QilanteRDP in the applications menu. The server defaults to loopback. With no arguments the launcher creates a TLS certificate and key on first use in `$XDG_CONFIG_HOME/qilanterdp` (default `~/.config/qilanterdp`). Put extra arguments in `options` there, one argument per line. Explicit arguments bypass these defaults and require `--cert` and `--key`. Use `qilanterdp-cert DIRECTORY` to generate a separate pair and `qilanterdp --help` for direct server options.
+
+The installer registers a systemd user unit and leaves it disabled. In a session with the display environment available to systemd, run `systemctl --user daemon-reload` then `systemctl --user start qilanterdp.service` to use it. Stop sharing before upgrading or removing the application. Disable any service you enabled with `systemctl --user disable --now qilanterdp.service`.
+
+```sh
+sudo "$bundle" --install --unattended  # fresh installation
+sudo "$bundle" --upgrade --unattended  # use the new bundle
+sudo "$bundle" --uninstall             # confirm interactively
+```
+
+Choose one package format per host. Manage DEB installations with dpkg. The bundle owns all of `/opt/qilanterdp` plus the integration links listed in `/opt/qilanterdp/manifest`. Keep local configuration outside that tree. Upgrades and removal retain user files and transaction logs in `/var/log/qilanterdp.*`. Failed transactions restore the previous files on ordinary command errors and handled signals. Power loss and SIGKILL can leave a backup in `/opt/.qilanterdp.*`.
+
+### Host requirements
+
+* Linux x86-64, glibc 2.36+, Linux-PAM with `pam_start_confdir`, Bash, GNU coreutils, getconf, flock, tar, gzip and executable temporary storage in /tmp. Installation requires root and writable /opt, /usr and /var/log. The bundle uses no host package manager.
+* Current desktop sharing uses host authentication modules and an existing common-auth/common-account, system-remote-login or system-auth policy. X11 needs a local display with XTEST for control. Wayland needs a session bus, PipeWire and a portal backend supporting ScreenCast and RemoteDesktop for control. Desktop permissions are checked at launch or connection time. No specific desktop shell is required.
+* Optional PCM sound needs a PulseAudio-compatible server. The private plugin set omits optional FFmpeg AAC and ADPCM encoders. The separate virtual Plasma launcher remains a source-tree feature.
+* Private libraries use relative ELF search paths. The runtime includes ICU, FreeRDP, OpenSSL, GStreamer plugins, PipeWire client modules, X11 tools and wl-clipboard. See `/opt/qilanterdp/licenses` for notices and common license texts. Rebuild to ship security updates to private dependencies.
+
+### Rebuild the release from the repository root
+
+Build on x86-64 with Git, Bash and rootless Podman (or set `CONTAINER_ENGINE=docker`).
+
+```sh
+scripts/build.sh --bundle           # build-release/QilanteRDP-<version>-linux-x86_64.bundle
+scripts/build.sh --bundle --deb     # also produce an amd64 DEB
+bash tests/bundle-matrix.sh build-release/QilanteRDP-0.1.0-linux-x86_64.bundle
+```
+
+The build downloads FreeRDP 3.33.1 if needed and compiles in Debian 12. It runs CTest before packaging the same staged application for both formats. The matrix runs offline inside Ubuntu 24.04 and 26.04, Debian 12, Arch and Fedora containers after image pulls. It checks corruption rejection, installation, ELF dependencies, certificate generation, rollback, configuration retention and removal. Session tests require a separate graphical test environment.
+
+## Build and test from source
 
 Install CMake, pkg-config, libX11, libXtst, libXfixes, OpenSSL development headers, FreeRDP 3 server development libraries, WinPR 3, wl-clipboard,
 GIO Unix, PipeWire (`libpipewire-0.3`) and GStreamer development libraries (app and video). PAM builds also require Cairo and xkbcommon development headers. Runtime plugins
@@ -33,6 +84,7 @@ with a moving ball. It does not open a screen-sharing prompt.
 
 Run this from a terminal in the desktop session you want to share. The launcher
 detects Wayland or X11 and requires PAM authentication for each connection.
+For a bundle or DEB installation, substitute `qilanterdp-share` for `./scripts/current-desktop.sh` in the examples below.
 
 ```bash
 ./scripts/current-desktop.sh --control --address 192.168.1.19 --port 3390 \
@@ -136,7 +188,7 @@ that only scale their local window still require a reconnect to change resolutio
 
 ## Clipboard
 
-Requires `wl-clipboard` (`wl-paste` / `wl-copy`).
+The bundle and DEB include `wl-paste` and `wl-copy`. For source builds, install `wl-clipboard` as shown below.
 
 | Distro | Install |
 |--------|---------|

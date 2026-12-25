@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=QilanteRDP
+Comment=Share this desktop over RDP
+Exec=/usr/bin/qilanterdp-share
+Icon=qilanterdp
+Terminal=true
+Categories=Network;RemoteAccess;
